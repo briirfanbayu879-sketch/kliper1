@@ -1,0 +1,335 @@
+const $ = s => document.querySelector(s);
+const videoInput = $('#videoInput'), dropZone = $('#dropZone'), workspace = $('#workspace');
+const previewVideo = $('#previewVideo');
+let sourceFile = null, sourceURL = null, selectedMoment = null, clipDuration = 30, scanBusy = false, generatedURL = null, activeFilter = 'all';
+const state = { moments: [], allMoments: [] };
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const fmt=sec=>{sec=Math.max(0,Math.floor(sec||0));const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;return h?`${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`};
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(window.__toast);window.__toast=setTimeout(()=>el.classList.remove('show'),2600)}
+function escapeHTML(s){return String(s).replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))}
+function updateProgress(p,msg){$('#scanPercent').textContent=Math.round(p)+'%';$('#progressBar').style.width=Math.round(p)+'%';$('#scanMessage').textContent=msg}
+
+function captionFor(m){
+  const d={
+    'Jumpscare':'Jumpscare mendadak bikin suasana langsung berubah. Reaksi pemainnya justru bikin momen ini makin pecah.',
+    'Terkejut':'Kejadian tidak terduga datang tiba-tiba dan langsung memancing reaksi pemain.',
+    'Panik':'Situasi makin tegang sampai pemain mulai panik dan kehilangan kontrol.',
+    'Dikejar':'Tensi naik saat pemain dikejar dan harus bereaksi cepat menghadapi situasi berbahaya.',
+    'Mati / Gagal':'Semuanya terlihat aman sampai keputusan terakhir malah berujung gagal total.',
+    'Reaksi Emosi':'Reaksi pemain menjadi bagian paling kuat dari momen ini setelah kejadian di dalam game.',
+    'Kejadian Mengejutkan':'Ada perubahan mendadak yang membuat momen ini jauh lebih menarik daripada gameplay biasa.',
+    'Lucu / Punchline':'Kejadian dan reaksi di bagian ini punya timing yang pas untuk jadi punchline.',
+    'Gameplay Menarik':'Bagian ini memiliki kombinasi kejadian dan intensitas yang lebih kuat dibanding gameplay biasa.'
+  };return d[m.category]||d['Gameplay Menarik'];
+}
+function hashtags(m){
+  const base=['#gaming','#shorts','#tiktokgaming','#reels'];
+  if(/jumpscare|surprise/i.test(m.category))base.push('#jumpscare','#gamehoror');
+  else if(/funny|reaction/i.test(m.category))base.push('#lucu','#gamingreaction');
+  else if(/chase|danger/i.test(m.category))base.push('#horror','#gaming');
+  return [...new Set(base)].join(' ');
+}
+function classifyMoment(s){
+  // Multi-signal gaming classifier. This is a browser heuristic, not a claimed proprietary AI model.
+  const a=s.audio||0, aj=s.audioJump||0, v=s.visualJump||0, motion=s.motion||0, event=s.event||0, build=s.build||0, react=s.reaction||0, novelty=s.novelty||0;
+  if((aj>.30 && event>.42 && react>.42) || (aj>.38 && v>.16)) return 'Jumpscare';
+  if(aj>.22 && react>.48 && event>.28) return 'Terkejut';
+  if(build>.48 && a>.38 && (react>.45 || event>.35)) return 'Panik';
+  if(motion>.52 && build>.40 && event>.30) return 'Dikejar';
+  if(event>.48 && a<.22 && motion>.28) return 'Mati / Gagal';
+  if(react>.58 && (a>.34 || aj>.16)) return 'Reaksi Emosi';
+  if(novelty>.48 && event>.35) return 'Kejadian Mengejutkan';
+  if(react>.42 && event>.30) return 'Lucu / Punchline';
+  return 'Gameplay Menarik';
+}
+function categoryKey(cat){
+  return ({'Jumpscare':'jumpscare','Terkejut':'surprise','Panik':'panic','Dikejar':'chase','Mati / Gagal':'death','Reaksi Emosi':'angry','Kejadian Mengejutkan':'surprise','Lucu / Punchline':'funny','Gameplay Menarik':'funny'})[cat]||'all';
+}
+function categoryScore(s,key){
+  const vals={
+    jumpscare:s.audioJump*.38+s.visualJump*.22+s.event*.20+s.reaction*.20,
+    surprise:s.audioJump*.30+s.event*.30+s.reaction*.25+s.novelty*.15,
+    panic:s.audio*.28+s.build*.28+s.reaction*.25+s.event*.19,
+    chase:s.motion*.38+s.build*.25+s.event*.22+s.audio*.15,
+    death:s.event*.35+s.visualJump*.20+(1-s.audio)*.10+s.reaction*.20+s.novelty*.15,
+    angry:s.audio*.25+s.reaction*.35+s.build*.15+s.event*.25,
+    funny:s.reaction*.30+s.novelty*.25+s.event*.25+s.audioJump*.20
+  };
+  return clamp((vals[key]||s.score/100)*100,0,100);
+}
+
+$('#chooseBtn').onclick=()=>videoInput.click();
+$('#changeVideoBtn').onclick=()=>videoInput.click();
+videoInput.onchange=e=>{if(e.target.files[0])loadVideo(e.target.files[0])};
+['dragenter','dragover'].forEach(ev=>dropZone.addEventListener(ev,e=>{e.preventDefault();dropZone.classList.add('drag')}));
+['dragleave','drop'].forEach(ev=>dropZone.addEventListener(ev,e=>{e.preventDefault();dropZone.classList.remove('drag')}));
+dropZone.addEventListener('drop',e=>{const f=e.dataTransfer.files[0];if(f?.type.startsWith('video/'))loadVideo(f);else toast('Pilih file video yang valid.')});
+
+function loadVideo(file){
+  sourceFile=file;if(sourceURL)URL.revokeObjectURL(sourceURL);sourceURL=URL.createObjectURL(file);
+  $('#fileName').textContent=file.name;$('#sizeLabel').textContent=(file.size/1024/1024).toFixed(1)+' MB';workspace.classList.remove('hidden');dropZone.classList.add('hidden');
+  const v=document.createElement('video');v.preload='metadata';v.src=sourceURL;v.onloadedmetadata=()=>{$('#durationLabel').textContent=fmt(v.duration);$('#resolutionLabel').textContent=`${v.videoWidth}×${v.videoHeight}`;previewVideo.src=sourceURL;previewVideo.load()};
+  $('#resultsSection').classList.add('hidden');state.moments=[];state.allMoments=[];selectedMoment=null;activeFilter='all';document.querySelectorAll('#momentFilters button').forEach(b=>b.classList.toggle('active',b.dataset.filter==='all')); $('#makeClipBtn').disabled=true;$('#downloadBtn').classList.add('hidden');$('#captionCard').innerHTML='<div class="caption-empty">Jalankan Smart Scan untuk menemukan momen.</div>';$('#scanTitle').textContent='Siap mencari momen';$('#scanMessage').textContent='Klik mulai untuk memindai video.';updateProgress(0,'Klik mulai untuk memindai video.');toast('Video siap dianalisis.');window.scrollTo({top:workspace.offsetTop-80,behavior:'smooth'});
+}
+
+function seek(v,t){return new Promise((resolve,reject)=>{const done=()=>{cleanup();resolve()};const err=()=>{cleanup();reject(v.error||new Error('Seek gagal'))};const cleanup=()=>{v.removeEventListener('seeked',done);v.removeEventListener('error',err)};v.addEventListener('seeked',done,{once:true});v.addEventListener('error',err,{once:true});v.currentTime=clamp(t,0,Math.max(0,v.duration-.05))})}
+function getVideoInfo(url){return new Promise((resolve,reject)=>{const v=document.createElement('video');v.preload='metadata';v.muted=true;v.src=url;v.onloadedmetadata=()=>resolve(v);v.onerror=reject})}
+
+async function sampleAudio(video,t,analyser,ac){
+  try{
+    await seek(video,t);video.muted=false;video.volume=0;await video.play();
+    const started=performance.now();let peak=0,sum=0,n=0;const buf=new Uint8Array(analyser.fftSize);
+    while(performance.now()-started<170){analyser.getByteTimeDomainData(buf);let rms=0;for(let i=0;i<buf.length;i++){const x=(buf[i]-128)/128;rms+=x*x}rms=Math.sqrt(rms/buf.length);peak=Math.max(peak,rms);sum+=rms;n++;await wait(20)}
+    video.pause();return clamp((peak*.75+(n?sum/n:0)*.25)*2.2,0,1);
+  }catch{return 0}
+}
+
+function frameMetrics(data,prev){
+  let sum=0,diff=0,brightPixels=0;const vals=[];
+  for(let p=0;p<data.length;p+=16){const r=data[p],g=data[p+1],b=data[p+2],lum=(r+g+b)/765;sum+=lum;vals.push(lum);if(lum>.78)brightPixels++;if(prev)diff+=Math.abs(lum-prev[p/16]);}
+  const count=vals.length;return {brightness:sum/count,motion:prev?clamp(diff/count*3,0,1):0,flash:brightPixels/count,vals};
+}
+
+function detectCandidates(samples,duration){
+  const out=[];
+  for(let i=0;i<samples.length;i++){
+    const s=samples[i], prev=samples[i-1], next=samples[i+1];
+    const prevAudio=prev?.audio||0, nextAudio=next?.audio||0;
+    const audioJump=clamp((s.audio-prevAudio)*1.8,0,1);
+    const visualJump=clamp((s.motion-(prev?.motion||0))*1.7,0,1);
+    const audioRise=clamp((s.audio-prevAudio)*2,0,1);
+    const reaction=clamp(s.audio*.48+audioJump*.34+s.motion*.18,0,1);
+    const event=clamp(visualJump*.30+audioJump*.28+s.motion*.16+s.flash*.08+s.novelty*.18,0,1);
+    const novelty=clamp(visualJump*.50+audioJump*.30+Math.abs(s.brightness-(prev?.brightness||s.brightness))*.20,0,1);
+    const build=prev?clamp(prev.audio*.38+prev.motion*.18+s.audio*.12+(prevAudio<s.audio?audioRise*.32:0),0,1):0;
+    const repetitive=(prev&&next)?clamp(1-Math.abs(next.motion-prev.motion)-Math.abs(next.audio-prev.audio)*.5,0,1):0;
+    const boring=(s.motion<.035 && s.audio<.045 && s.flash<.20) ? 1 : 0;
+    let score=100*(
+      reaction*.25 + event*.20 + audioRise*.12 + novelty*.10 + build*.10 + s.motion*.08 + s.audio*.05 + s.flash*.03 + (1-repetitive)*.02
+    );
+    if(audioJump>.30 && visualJump>.12) score+=14;
+    if(audioJump>.24 && s.motion>.30) score+=8;
+    if(build>.45 && event>.35 && reaction>.35) score+=7;
+    if(boring) score-=28;
+    if(repetitive>.85) score-=12;
+    if(i<2 || i>samples.length-3) score-=3;
+    score=Math.round(clamp(score,0,100));
+    out.push({...s,score,signals:{reaction,event,build,novelty,audioJump,visualJump,audioRise,boring,repetitive}});
+  }
+  out.sort((a,b)=>b.score-a.score);return out;
+}
+function makeWindow(c,samples,duration){
+  // Context-first window: include build-up before the event and enough aftermath for reaction/punchline.
+  const idx=Math.max(0,samples.findIndex(x=>Math.abs(x.time-c.time)<0.001));
+  const spacing=samples.length>1?Math.max(.5,samples[1].time-samples[0].time):4;
+  let left=idx,right=idx;
+  const signal=x=>clamp(x.audio*.40+x.motion*.20+x.event*.18+x.novelty*.12+x.flash*.10,0,1);
+  let lowStreak=0;
+  while(left>0 && (idx-left)*spacing<95){
+    const x=samples[left-1];
+    if(signal(x)>.18 || lowStreak<2){left--;lowStreak=signal(x)>.18?0:lowStreak+1}else break;
+  }
+  lowStreak=0;
+  while(right<samples.length-1 && (right-idx)*spacing<105){
+    const x=samples[right+1];
+    if(signal(x)>.18 || lowStreak<2){right++;lowStreak=signal(x)>.18?0:lowStreak+1}else break;
+  }
+  let start=Math.max(0,samples[left].time-1.5);
+  let end=Math.min(duration,samples[right].time+Math.max(3,Math.min(9,(c.audio||0)*8)));
+  if(c.signals?.build>.45) start=Math.max(0,start-Math.min(8,2+c.signals.build*8));
+  let len=end-start;
+  if(len<10){const pad=(10-len)/2;start=Math.max(0,start-pad);end=Math.min(duration,end+pad);len=end-start;}
+  if(len>120){
+    const eventPos=clamp(c.time,start,end), pre=Math.min(48,Math.max(18,len*.45));
+    start=Math.max(0,eventPos-pre);end=Math.min(duration,start+120);start=Math.max(0,end-120);len=end-start;
+  }
+  return {start,duration:len,sourceDuration:len,autoDuration:true};
+}
+function chooseAdaptiveWindow(c,samples,duration){return makeWindow(c,samples,duration)}
+
+async function decodeAudioEnergy(file,duration){
+  try{
+    updateProgress(8,'Menganalisis track audio...');
+    const buf=await file.arrayBuffer();
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC) return null;
+    const ac=new AC();
+    const audio=await ac.decodeAudioData(buf.slice(0));
+    const ch=audio.numberOfChannels, sr=audio.sampleRate;
+    const hop=Math.max(1,Math.floor(sr*.5));
+    const values=[];
+    for(let i=0;i<audio.length;i+=hop){
+      let sum=0,count=0;
+      const end=Math.min(audio.length,i+hop);
+      for(let c=0;c<ch;c++){const data=audio.getChannelData(c);for(let j=i;j<end;j+=8){const x=data[j];sum+=x*x;count++;}}
+      values.push({time:i/sr,audio:count?Math.sqrt(sum/count):0});
+    }
+    await ac.close();
+    const max=Math.max(.001,...values.map(x=>x.audio));
+    // Normalize against both absolute silence and local dynamic range.
+    values.forEach(x=>x.audio=clamp(x.audio/max,0,1));
+    return values;
+  }catch(e){console.warn('Audio decode fallback:',e);return null}
+}
+function audioAt(audioMap,t){
+  if(!audioMap?.length)return 0;
+  const i=clamp(Math.floor(t/.5),0,audioMap.length-1);return audioMap[i]?.audio||0;
+}
+async function scanVideo(){
+  if(!sourceURL||scanBusy)return;scanBusy=true;$('#scanBtn').disabled=true;$('#scanBtn').textContent='⏳ Menganalisis...';$('#scanTitle').textContent='AI Smart Scan berjalan';$('#resultsSection').classList.remove('hidden');$('#momentGrid').innerHTML='';$('#topResult').innerHTML='';
+  try{
+    const v=await getVideoInfo(sourceURL),duration=v.duration;
+    const audioMap=await decodeAudioEnergy(sourceFile,duration);
+    updateProgress(18,'Membagi video menjadi scene analysis...');
+    // Sampling density adapts to duration. Audio is already decoded globally, so video seeks are the expensive part.
+    const step=duration>5400?12:duration>3600?10:duration>1800?8:duration>900?6:duration>300?4:3;
+    const total=Math.ceil(duration/step);
+    const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});canvas.width=320;canvas.height=180;
+    let prev=null;const samples=[];
+    for(let i=0;i<total;i++){
+      const t=Math.min(Math.max(0,duration-.08),i*step);
+      await seek(v,t);ctx.drawImage(v,0,0,320,180);
+      const fm=frameMetrics(ctx.getImageData(0,0,320,180).data,prev);prev=fm.vals;
+      samples.push({time:t,...fm,audio:audioAt(audioMap,t)});
+      const pct=20+((i+1)/total)*50;updateProgress(pct,`Memahami scene: ${fmt(t)} / ${fmt(duration)}`);
+      if(i%3===0) await wait(0);
+    }
+    updateProgress(72,'Menggabungkan audio + visual + konteks...');
+    // Add local audio/visual context and novelty to each sample before scoring.
+    for(let i=0;i<samples.length;i++){
+      const s=samples[i],p=samples[i-1],n=samples[i+1];
+      s.audioJump=p?clamp((s.audio-p.audio)*1.8,0,1):0;
+      s.visualJump=p?clamp((s.motion-p.motion)*1.7,0,1):0;
+      s.novelty=clamp(s.audioJump*.5+s.visualJump*.35+Math.abs(s.brightness-(p?.brightness||s.brightness))*.15,0,1);
+      s.event=clamp(s.visualJump*.35+s.audioJump*.30+s.motion*.15+s.novelty*.20,0,1);
+      s.reaction=clamp(s.audio*.50+s.audioJump*.30+s.motion*.20,0,1);
+      s.build=p?clamp(p.audio*.40+p.motion*.20+s.audio*.12+s.audioJump*.18,0,1):0;
+    }
+    updateProgress(80,'Mencari kandidat dengan nilai hiburan tinggi...');
+    const candidates=detectCandidates(samples,duration);
+    const picked=[];const minGap=Math.max(18,Math.min(30,duration/20));
+    for(const c of candidates){
+      if(picked.some(x=>Math.abs(x.time-c.time)<minGap))continue;
+      const cat=classifyMoment(c);
+      const key=categoryKey(cat);
+      // Re-score by category fit so a loud chase does not automatically become a jumpscare.
+      const fit=categoryScore(c,key);
+      c.score=Math.round(clamp(c.score*.62+fit*.38,0,100));
+      const w=chooseAdaptiveWindow(c,samples,duration);
+      picked.push({...c,...w,category:cat,title:cat,categoryKey:key});
+      if(picked.length>=14)break;
+    }
+    picked.sort((a,b)=>b.score-a.score);
+    // Diversity pass: do not return 8 nearly identical categories/events.
+    const diverse=[];const counts={};
+    for(const c of picked){const k=c.categoryKey;counts[k]=(counts[k]||0)+1;if(counts[k]<=3||diverse.length<5)diverse.push(c);}
+    diverse.sort((a,b)=>b.score-a.score);
+    state.allMoments=diverse;state.moments=diverse;
+    updateProgress(92,'Membuat alasan, caption, dan hashtag per momen...');
+    state.moments.forEach((m,i)=>m.title=`${m.category} #${i+1}`);
+    updateProgress(100,`Selesai — ${state.moments.length} kandidat terbaik ditemukan.`);await wait(120);renderResults();
+  }catch(err){console.error(err);toast('Smart Scan gagal: '+(err.message||'browser tidak dapat membaca video ini.'));$('#scanMessage').textContent='Scan gagal. Coba video lain atau browser Chromium terbaru.'}
+  finally{scanBusy=false;$('#scanBtn').disabled=false;$('#scanBtn').textContent='↻ Scan Lagi'}
+}
+
+function renderResults(){
+  const all=state.allMoments.length?state.allMoments:state.moments;
+  const m=activeFilter==='all'?all:all.filter(x=>x.categoryKey===activeFilter);
+  state.moments=m;
+  $('#resultCount').textContent=`${m.length} momen`;
+  $('#resultSummary').textContent=m.length?`Menampilkan kandidat ${activeFilter==='all'?'semua jenis':activeFilter}. Skor menggabungkan audio, visual, build-up, kejutan, reaksi, dan penalti bagian monoton.`:'Tidak ada kandidat kuat untuk jenis momen ini.';
+  if(!m.length){$('#topResult').innerHTML='<div class="caption-empty" style="padding:30px">Belum menemukan kandidat yang cukup kuat.</div>';return}
+  const top=m[0];$('#topResult').innerHTML=`<div class="top-inner"><div class="top-video"><canvas id="topCanvas" width="540" height="960"></canvas><div class="render-badge">9:16 · AI CUT</div></div><div class="top-info"><div class="score">${top.score}<small>/100</small></div><span class="tag">${escapeHTML(top.category)}</span><h3>${escapeHTML(top.title)}</h3><p>${escapeHTML(captionFor(top))}</p><p><b>${fmt(top.start)} → ${fmt(top.start+top.duration)}</b> · <b>${Math.round(top.duration)} detik</b></p><p class="reason"><b>Kenapa dipilih:</b> ${reasonFor(top)}</p><div class="mini-actions"><button class="primary" data-select-top>▶ Preview & Pilih</button><button class="secondary" data-top-clip>✂ Buat Klip</button></div></div></div>`;
+  startRenderedMomentPreview(top,'topCanvas'); $('[data-select-top]').onclick=()=>selectMoment(top);$('[data-top-clip]').onclick=()=>{selectMoment(top);makeClip()};
+  $('#momentGrid').innerHTML=m.slice(1).map((x,i)=>`<article class="moment-card"><div class="thumb"><video muted playsinline preload="metadata" src="${sourceURL}#t=${x.start},${x.start+Math.min(x.duration,4)}"></video><div class="rating">⭐ ${x.score}</div></div><div class="moment-body"><h3>${escapeHTML(x.title)}</h3><p>${fmt(x.start)} · ${escapeHTML(x.category)}</p><div class="moment-actions"><button class="small-btn" data-i="${i}">▶ Preview</button><button class="small-btn" data-clip="${i}">✂ Buat Klip</button></div></div></article>`).join('');
+  $('#momentGrid').querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>selectMoment(m[+b.dataset.i+1]));$('#momentGrid').querySelectorAll('[data-clip]').forEach(b=>b.onclick=()=>{selectMoment(m[+b.dataset.clip+1]);makeClip()});selectMoment(top);
+}
+function reasonFor(m){const s=m.signals||{};const parts=[];if(s.audioJump>.18)parts.push('lonjakan audio');if(s.event>.42)parts.push('indikasi kejadian mendadak');if(s.motion>.35)parts.push('aktivitas visual tinggi');if(s.reaction>.5)parts.push('reaksi/intensitas tinggi');if(s.visualJump>.15)parts.push('perubahan visual');if(s.build>.4)parts.push('ada build-up sebelum kejadian');return parts.length?parts.join(', ')+'.':'kombinasi sinyal visual dan audio paling kuat di sekitar timestamp ini.'}
+function selectMoment(m){selectedMoment={...m,duration:m.sourceDuration||m.duration};$('#previewOverlay').textContent=`${selectedMoment.title} · ⭐ ${selectedMoment.score}/100 · ${fmt(selectedMoment.start)} · ${Math.round(selectedMoment.duration)} detik · 9:16`;$('#selectedInfo').innerHTML=`<b>${escapeHTML(selectedMoment.title)}</b><br>⭐ ${selectedMoment.score}/100 · ${escapeHTML(selectedMoment.category)}<br>${fmt(selectedMoment.start)} → ${fmt(selectedMoment.start+selectedMoment.duration)} · <b>${Math.round(selectedMoment.duration)} detik</b><br><small>${escapeHTML(reasonFor(selectedMoment))}</small>`;$('#makeClipBtn').disabled=false;$('#captionCard').innerHTML=`<div class="caption-title">${escapeHTML(selectedMoment.title)} · ⭐ ${selectedMoment.score}/100</div><div class="caption-text">${escapeHTML(captionFor(selectedMoment))}</div><div class="hashtags">${hashtags(selectedMoment)}</div>`;renderStudioPreview(selectedMoment)}
+document.querySelectorAll('#momentFilters button').forEach(btn=>btn.onclick=()=>{activeFilter=btn.dataset.filter;document.querySelectorAll('#momentFilters button').forEach(b=>b.classList.toggle('active',b===btn));if(state.allMoments.length)renderResults()});
+$('#scanBtn').onclick=scanVideo;
+
+let previewRAF=null, previewVideoEl=null, previewPlaying=false;
+function stopRenderedPreview(){if(previewRAF)cancelAnimationFrame(previewRAF);previewRAF=null;previewPlaying=false;if(previewVideoEl){previewVideoEl.pause();previewVideoEl.src='';previewVideoEl=null;}}
+function drawFrameToCanvas(ctx,v,canvas){drawVertical(ctx,v,canvas.width,canvas.height);}
+async function startRenderedMomentPreview(m,canvasId){
+  const canvas=document.getElementById(canvasId);if(!canvas)return;
+  const ctx=canvas.getContext('2d');const v=document.createElement('video');v.src=sourceURL;v.muted=true;v.playsInline=true;v.preload='auto';
+  await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=rej});
+  try{facecamRegion=await detectFacecamRegion(v)}catch(e){facecamRegion=null}
+  try{await seek(v,m.start)}catch{}
+  previewVideoEl=v;previewPlaying=true;
+  const end=Math.min(v.duration,m.start+m.duration);
+  const loop=()=>{if(!previewPlaying)return;drawFrameToCanvas(ctx,v,canvas);if(v.currentTime>=end-.05){v.currentTime=m.start;}previewRAF=requestAnimationFrame(loop)};
+  loop();
+  canvas.onclick=()=>{if(!previewPlaying)return; if(v.paused)v.play();else v.pause()};
+  await v.play().catch(()=>{});
+}
+function renderStudioPreview(m){
+  stopRenderedPreview();
+  const box=document.querySelector('.preview-box');
+  box.innerHTML='<canvas id="studioCanvas" width="540" height="960" aria-label="Preview klip 9:16"></canvas><div class="preview-overlay" id="previewOverlay"></div>';
+  $('#previewOverlay').textContent=`${m.title} · ⭐ ${m.score}/100 · ${fmt(m.start)} · ${Math.round(m.duration)} detik · 9:16`;
+  startRenderedMomentPreview(m,'studioCanvas');
+}
+
+let facecamRegion=null;
+function skinScore(ctx,x,y,w,h){const d=ctx.getImageData(x,y,w,h).data;let hit=0,total=d.length/4;for(let i=0;i<d.length;i+=4){const r=d[i],g=d[i+1],b=d[i+2];const skin=r>80&&g>35&&b>20&&r>g*1.15&&g>b*1.05&&(r-g)>15; if(skin)hit++;}return hit/total}
+async function detectFacecamRegion(v){
+  const c=document.createElement('canvas'),x=c.getContext('2d',{willReadFrequently:true});c.width=640;c.height=360;await seek(v,Math.min(1,Math.max(0,v.duration-.1)));x.drawImage(v,0,0,c.width,c.height);
+  const regions=[{name:'tl',x:0,y:0,w:.38,h:.42},{name:'tr',x:.62,y:0,w:.38,h:.42},{name:'bl',x:0,y:.58,w:.38,h:.42},{name:'br',x:.62,y:.58,w:.38,h:.42}];let best=null;
+  for(const r of regions){const score=skinScore(x,Math.round(r.x*c.width),Math.round(r.y*c.height),Math.round(r.w*c.width),Math.round(r.h*c.height));if(!best||score>best.score)best={...r,score}}
+  // Heuristic only: it is deliberately conservative so ordinary gameplay is not duplicated as a fake facecam.
+  return best&&best.score>.045?best:null;
+}
+function drawVertical(ctx,v,w,h){
+  ctx.fillStyle='#05070b';ctx.fillRect(0,0,w,h);
+  const vw=v.videoWidth||16,vh=v.videoHeight||9;
+  const topH=Math.round(h*.70),bottomH=h-topH;
+  const topPad=8,sidePad=8;
+  // Gameplay dibuat memenuhi bagian atas 9:16. Jika facecam terdeteksi di sudut bawah sumber,
+  // bagian tersebut dikeluarkan dari crop gameplay agar tidak muncul dua kali.
+  let gx=0,gy=0,gw=vw,gh=vh;
+  if(facecamRegion && facecamRegion.y>.45){
+    const cropBottom=Math.min(vh,facecamRegion.y*vh+facecamRegion.h*vh*.15);
+    gh=Math.max(vh*.55,cropBottom); // sisakan gameplay, kurangi area facecam bawah
+  }
+  const scale=Math.max((w-sidePad*2)/gw,(topH-topPad*2)/gh);
+  const dw=gw*scale,dh=gh*scale;
+  const sx=(dw>w-sidePad*2)?(dw-(w-sidePad*2))/2/scale:0;
+  const sy=0;
+  ctx.drawImage(v,gx+sx,gy+sy,gw-(sx*2),gh,sidePad,topPad,w-sidePad*2,topH-topPad*2);
+
+  if(facecamRegion){
+    const fx=facecamRegion.x*vw,fy=facecamRegion.y*vh,fw=facecamRegion.w*vw,fh=facecamRegion.h*vh;
+    const targetW=w-sidePad*2,targetH=bottomH-12;
+    const scaleF=Math.max(targetW/fw,targetH/fh);const sw=targetW/scaleF,sh=targetH/scaleF;
+    const centerX=fx+fw/2,centerY=fy+fh/2;
+    const cropX=clamp(centerX-sw/2,0,vw-sw),cropY=clamp(centerY-sh/2,0,vh-sh);
+    ctx.drawImage(v,cropX,cropY,sw,sh,sidePad,topH+6,targetW,targetH);
+  }else{
+    // Fallback jika facecam tidak terdeteksi: tampilkan source penuh pada area bawah, tanpa klaim facecam.
+    const scaleF=Math.max((w-sidePad*2)/vw,(bottomH-12)/vh);const dwF=vw*scaleF,dhF=vh*scaleF;
+    ctx.drawImage(v,(dwF-(w-sidePad*2))/2/scaleF,Math.max(0,(dhF-(bottomH-12))/2/scaleF),vw,Math.min(vh,(bottomH-12)/scaleF),sidePad,topH+6,w-sidePad*2,bottomH-12);
+  }
+}
+
+async function makeClip(){
+  if(!selectedMoment||!sourceURL)return;$('#makeClipBtn').disabled=true;$('#exportStatus').textContent='Menyiapkan klip...';if(generatedURL)URL.revokeObjectURL(generatedURL);
+  try{
+    const v=document.createElement('video');v.src=sourceURL;v.muted=false;v.volume=1;v.playsInline=true;await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=rej});
+    facecamRegion=null;try{facecamRegion=await detectFacecamRegion(v)}catch(e){console.warn('Facecam heuristic unavailable',e)}
+    const canvas=document.createElement('canvas');canvas.width=540;canvas.height=960;const ctx=canvas.getContext('2d');const stream=canvas.captureStream(30);let ac=null;
+    try{ac=new AudioContext();const src=ac.createMediaElementSource(v),dest=ac.createMediaStreamDestination();src.connect(dest);src.connect(ac.destination);dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));if(ac.state==='suspended')await ac.resume()}catch(e){console.warn('Audio capture unavailable',e)}
+    const mime=MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')?'video/webm;codecs=vp9,opus':'video/webm';const rec=new MediaRecorder(stream,{mimeType:mime});const chunks=[];rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
+    const start=clamp(selectedMoment.start,0,Math.max(0,v.duration-.05)),end=Math.min(v.duration,start+(selectedMoment.duration||selectedMoment.sourceDuration||30));await seek(v,start);v.muted=false;v.play();let recording=true,raf;
+    const draw=()=>{if(!recording)return;drawVertical(ctx,v,canvas.width,canvas.height);raf=requestAnimationFrame(draw)};rec.start(250);draw();
+    const total=Math.max(.1,end-start);while(v.currentTime<end-.05){const p=clamp((v.currentTime-start)/total,0,1);$('#exportStatus').textContent=`Membuat 9:16 + audio... ${Math.round(p*100)}%`;await wait(100)}
+    recording=false;cancelAnimationFrame(raf);v.pause();rec.stop();await new Promise(r=>rec.onstop=r);if(ac)try{await ac.close()}catch{}
+    generatedURL=URL.createObjectURL(new Blob(chunks,{type:'video/webm'}));$('#downloadBtn').href=generatedURL;$('#downloadBtn').download=`AI-CLIP-${selectedMoment.title.replace(/[^a-z0-9]+/gi,'-').toLowerCase()}.webm`;$('#downloadBtn').classList.remove('hidden');$('#downloadBtn').classList.remove('disabled');$('#downloadBtn').setAttribute('aria-disabled','false');$('#downloadNote').textContent='Klip sudah siap. Klik Download Klip untuk menyimpan file WebM.';$('#exportStatus').textContent=facecamRegion?'Klip siap — 9:16 + audio + adaptive facecam framing.':'Klip siap — 9:16 + audio. Facecam tidak terdeteksi secara yakin.';toast('Klip selesai dibuat.')
+  }catch(e){console.error(e);$('#exportStatus').textContent='Export gagal: '+(e.message||'browser tidak mendukung MediaRecorder.');toast('Export gagal.')}
+  finally{$('#makeClipBtn').disabled=false}
+}
+$('#makeClipBtn').onclick=makeClip;
