@@ -32,16 +32,17 @@ function hashtags(m){
   return [...new Set(base)].join(' ');
 }
 function classifyMoment(s){
-  // Multi-signal gaming classifier. This is a browser heuristic, not a claimed proprietary AI model.
-  const a=s.audio||0, aj=s.audioJump||0, v=s.visualJump||0, motion=s.motion||0, event=s.event||0, build=s.build||0, react=s.reaction||0, novelty=s.novelty||0;
-  if((aj>.30 && event>.42 && react>.42) || (aj>.38 && v>.16)) return 'Jumpscare';
-  if(aj>.22 && react>.48 && event>.28) return 'Terkejut';
-  if(build>.48 && a>.38 && (react>.45 || event>.35)) return 'Panik';
-  if(motion>.52 && build>.40 && event>.30) return 'Dikejar';
-  if(event>.48 && a<.22 && motion>.28) return 'Mati / Gagal';
-  if(react>.58 && (a>.34 || aj>.16)) return 'Reaksi Emosi';
-  if(novelty>.48 && event>.35) return 'Kejadian Mengejutkan';
-  if(react>.42 && event>.30) return 'Lucu / Punchline';
+  // Evidence-gated labels: audio/visual spikes alone are not enough to call a scene a jumpscare.
+  const a=s.audio||0, aj=s.audioJump||0, v=s.visualJump||0, motion=s.motion||0;
+  const event=s.event||0, build=s.build||0, react=s.reaction||0, novelty=s.novelty||0;
+  if(aj>.42 && event>.34 && react>.38 && (v>.16 || motion>.30)) return 'Jumpscare';
+  if(aj>.30 && react>.48 && event>.28) return 'Terkejut';
+  if(build>.40 && a>.30 && (react>.48 || event>.40)) return 'Panik';
+  if(motion>.48 && build>.30 && event>.32) return 'Dikejar';
+  if(event>.48 && a<.30 && motion>.28) return 'Mati / Gagal';
+  if(react>.62 && (a>.30 || aj>.20)) return 'Reaksi Emosi';
+  if(novelty>.55 && event>.38) return 'Kejadian Mengejutkan';
+  if(react>.48 && event>.36) return 'Lucu / Punchline';
   return 'Gameplay Menarik';
 }
 function categoryKey(cat){
@@ -121,31 +122,18 @@ function detectCandidates(samples,duration){
   out.sort((a,b)=>b.score-a.score);return out;
 }
 function makeWindow(c,samples,duration){
-  // Context-first window: include build-up before the event and enough aftermath for reaction/punchline.
-  const idx=Math.max(0,samples.findIndex(x=>Math.abs(x.time-c.time)<0.001));
-  const spacing=samples.length>1?Math.max(.5,samples[1].time-samples[0].time):4;
-  let left=idx,right=idx;
-  const signal=x=>clamp(x.audio*.40+x.motion*.20+x.event*.18+x.novelty*.12+x.flash*.10,0,1);
-  let lowStreak=0;
-  while(left>0 && (idx-left)*spacing<95){
-    const x=samples[left-1];
-    if(signal(x)>.18 || lowStreak<2){left--;lowStreak=signal(x)>.18?0:lowStreak+1}else break;
-  }
-  lowStreak=0;
-  while(right<samples.length-1 && (right-idx)*spacing<105){
-    const x=samples[right+1];
-    if(signal(x)>.18 || lowStreak<2){right++;lowStreak=signal(x)>.18?0:lowStreak+1}else break;
-  }
-  let start=Math.max(0,samples[left].time-1.5);
-  let end=Math.min(duration,samples[right].time+Math.max(3,Math.min(9,(c.audio||0)*8)));
-  if(c.signals?.build>.45) start=Math.max(0,start-Math.min(8,2+c.signals.build*8));
-  let len=end-start;
-  if(len<10){const pad=(10-len)/2;start=Math.max(0,start-pad);end=Math.min(duration,end+pad);len=end-start;}
-  if(len>120){
-    const eventPos=clamp(c.time,start,end), pre=Math.min(48,Math.max(18,len*.45));
-    start=Math.max(0,eventPos-pre);end=Math.min(duration,start+120);start=Math.max(0,end-120);len=end-start;
-  }
-  return {start,duration:len,sourceDuration:len,autoDuration:true};
+  // Keep the event and its context, but avoid stretching a short moment into a 75–120s clip.
+  const category=c.category||classifyMoment(c);
+  let before=12, after=18;
+  if(category==='Jumpscare' || category==='Terkejut'){before=14;after=16;}
+  else if(category==='Panik' || category==='Dikejar'){before=18;after=22;}
+  else if(category==='Lucu / Punchline' || category==='Reaksi Emosi'){before=12;after=20;}
+  const eventPos=clamp(c.time,0,duration);
+  let start=Math.max(0,eventPos-before), end=Math.min(duration,eventPos+after);
+  // Expand only when the source is too close to a boundary; hard cap remains 120 seconds.
+  if(end-start<12){const missing=12-(end-start);start=Math.max(0,start-missing/2);end=Math.min(duration,end+missing/2);}
+  if(end-start>120) end=start+120;
+  return {start,duration:end-start,sourceDuration:end-start,autoDuration:true};
 }
 function chooseAdaptiveWindow(c,samples,duration){return makeWindow(c,samples,duration)}
 
@@ -167,9 +155,12 @@ async function decodeAudioEnergy(file,duration){
       values.push({time:i/sr,audio:count?Math.sqrt(sum/count):0});
     }
     await ac.close();
-    const max=Math.max(.001,...values.map(x=>x.audio));
-    // Normalize against both absolute silence and local dynamic range.
-    values.forEach(x=>x.audio=clamp(x.audio/max,0,1));
+    const sorted=values.map(x=>x.audio).sort((a,b)=>a-b);
+    const p95=sorted[Math.min(sorted.length-1,Math.floor(sorted.length*.95))]||.001;
+    const floor=sorted[Math.min(sorted.length-1,Math.floor(sorted.length*.20))]||0;
+    const range=Math.max(.001,p95-floor);
+    // Robust normalization prevents one isolated loud peak from flattening all other events.
+    values.forEach(x=>x.audio=clamp((x.audio-floor)/range,0,1));
     return values;
   }catch(e){console.warn('Audio decode fallback:',e);return null}
 }
@@ -184,7 +175,7 @@ async function scanVideo(){
     const audioMap=await decodeAudioEnergy(sourceFile,duration);
     updateProgress(18,'Membagi video menjadi scene analysis...');
     // Sampling density adapts to duration. Audio is already decoded globally, so video seeks are the expensive part.
-    const step=duration>5400?12:duration>3600?10:duration>1800?8:duration>900?6:duration>300?4:3;
+    const step=duration>5400?4:duration>3600?3:duration>1800?2.5:duration>900?2:duration>300?1.5:1;
     const total=Math.ceil(duration/step);
     const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});canvas.width=320;canvas.height=180;
     let prev=null;const samples=[];
@@ -213,6 +204,8 @@ async function scanVideo(){
     for(const c of candidates){
       if(picked.some(x=>Math.abs(x.time-c.time)<minGap))continue;
       const cat=classifyMoment(c);
+      // Discard low-evidence candidates instead of filling the list with weak false positives.
+      if(c.score<24 || (cat==='Gameplay Menarik' && c.score<38)) continue;
       const key=categoryKey(cat);
       // Re-score by category fit so a loud chase does not automatically become a jumpscare.
       const fit=categoryScore(c,key);
@@ -224,7 +217,7 @@ async function scanVideo(){
     picked.sort((a,b)=>b.score-a.score);
     // Diversity pass: do not return 8 nearly identical categories/events.
     const diverse=[];const counts={};
-    for(const c of picked){const k=c.categoryKey;counts[k]=(counts[k]||0)+1;if(counts[k]<=3||diverse.length<5)diverse.push(c);}
+    for(const c of picked){const k=c.categoryKey;counts[k]=(counts[k]||0)+1;if(counts[k]<=2)diverse.push(c);}
     diverse.sort((a,b)=>b.score-a.score);
     state.allMoments=diverse;state.moments=diverse;
     updateProgress(92,'Membuat alasan, caption, dan hashtag per momen...');
@@ -278,11 +271,24 @@ function renderStudioPreview(m){
 let facecamRegion=null;
 function skinScore(ctx,x,y,w,h){const d=ctx.getImageData(x,y,w,h).data;let hit=0,total=d.length/4;for(let i=0;i<d.length;i+=4){const r=d[i],g=d[i+1],b=d[i+2];const skin=r>80&&g>35&&b>20&&r>g*1.15&&g>b*1.05&&(r-g)>15; if(skin)hit++;}return hit/total}
 async function detectFacecamRegion(v){
-  const c=document.createElement('canvas'),x=c.getContext('2d',{willReadFrequently:true});c.width=640;c.height=360;await seek(v,Math.min(1,Math.max(0,v.duration-.1)));x.drawImage(v,0,0,c.width,c.height);
-  const regions=[{name:'tl',x:0,y:0,w:.38,h:.42},{name:'tr',x:.62,y:0,w:.38,h:.42},{name:'bl',x:0,y:.58,w:.38,h:.42},{name:'br',x:.62,y:.58,w:.38,h:.42}];let best=null;
-  for(const r of regions){const score=skinScore(x,Math.round(r.x*c.width),Math.round(r.y*c.height),Math.round(r.w*c.width),Math.round(r.h*c.height));if(!best||score>best.score)best={...r,score}}
-  // Heuristic only: it is deliberately conservative so ordinary gameplay is not duplicated as a fake facecam.
-  return best&&best.score>.045?best:null;
+  const c=document.createElement('canvas'),x=c.getContext('2d',{willReadFrequently:true});c.width=640;c.height=360;
+  const regions=[{name:'tl',x:0,y:0,w:.38,h:.42},{name:'tr',x:.62,y:0,w:.38,h:.42},{name:'bl',x:0,y:.58,w:.38,h:.42},{name:'br',x:.62,y:.58,w:.38,h:.42}];
+  const totals=Object.fromEntries(regions.map(r=>[r.name,0]));
+  const points=[Math.min(.5,v.duration*.15),Math.min(v.duration*.5,Math.max(.5,v.duration*.5)),Math.max(.5,v.duration*.85)];
+  let valid=0;
+  for(const t of points){
+    try{await seek(v,Math.min(t,Math.max(0,v.duration-.1)));x.drawImage(v,0,0,c.width,c.height);valid++;}
+    catch{continue;}
+    for(const r of regions){
+      const score=skinScore(x,Math.round(r.x*c.width),Math.round(r.y*c.height),Math.round(r.w*c.width),Math.round(r.h*c.height));
+      totals[r.name]+=score;
+    }
+  }
+  if(!valid)return null;
+  const ranked=regions.map(r=>({...r,score:totals[r.name]/valid})).sort((a,b)=>b.score-a.score);
+  const best=ranked[0],second=ranked[1];
+  // A persistent corner signal is more likely to be a facecam than a one-frame hand/skin patch.
+  return best.score>.055 && best.score>second.score*1.12 ? best : null;
 }
 function drawVertical(ctx,v,w,h){
   ctx.fillStyle='#05070b';ctx.fillRect(0,0,w,h);
@@ -317,19 +323,55 @@ function drawVertical(ctx,v,w,h){
 }
 
 async function makeClip(){
-  if(!selectedMoment||!sourceURL)return;$('#makeClipBtn').disabled=true;$('#exportStatus').textContent='Menyiapkan klip...';if(generatedURL)URL.revokeObjectURL(generatedURL);
+  if(!selectedMoment||!sourceURL)return;
+  $('#makeClipBtn').disabled=true;$('#exportStatus').textContent='Menyiapkan klip...';
+  if(generatedURL)URL.revokeObjectURL(generatedURL);
+  let ac=null, raf=0, v=null, stream=null, rec=null;
   try{
-    const v=document.createElement('video');v.src=sourceURL;v.muted=false;v.volume=1;v.playsInline=true;await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=rej});
-    facecamRegion=null;try{facecamRegion=await detectFacecamRegion(v)}catch(e){console.warn('Facecam heuristic unavailable',e)}
-    const canvas=document.createElement('canvas');canvas.width=540;canvas.height=960;const ctx=canvas.getContext('2d');const stream=canvas.captureStream(30);let ac=null;
-    try{ac=new AudioContext();const src=ac.createMediaElementSource(v),dest=ac.createMediaStreamDestination();src.connect(dest);src.connect(ac.destination);dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));if(ac.state==='suspended')await ac.resume()}catch(e){console.warn('Audio capture unavailable',e)}
-    const mime=MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')?'video/webm;codecs=vp9,opus':'video/webm';const rec=new MediaRecorder(stream,{mimeType:mime});const chunks=[];rec.ondataavailable=e=>e.data.size&&chunks.push(e.data);
-    const start=clamp(selectedMoment.start,0,Math.max(0,v.duration-.05)),end=Math.min(v.duration,start+(selectedMoment.duration||selectedMoment.sourceDuration||30));await seek(v,start);v.muted=false;v.play();let recording=true,raf;
-    const draw=()=>{if(!recording)return;drawVertical(ctx,v,canvas.width,canvas.height);raf=requestAnimationFrame(draw)};rec.start(250);draw();
-    const total=Math.max(.1,end-start);while(v.currentTime<end-.05){const p=clamp((v.currentTime-start)/total,0,1);$('#exportStatus').textContent=`Membuat 9:16 + audio... ${Math.round(p*100)}%`;await wait(100)}
-    recording=false;cancelAnimationFrame(raf);v.pause();rec.stop();await new Promise(r=>rec.onstop=r);if(ac)try{await ac.close()}catch{}
-    generatedURL=URL.createObjectURL(new Blob(chunks,{type:'video/webm'}));$('#downloadBtn').href=generatedURL;$('#downloadBtn').download=`AI-CLIP-${selectedMoment.title.replace(/[^a-z0-9]+/gi,'-').toLowerCase()}.webm`;$('#downloadBtn').classList.remove('hidden');$('#downloadBtn').classList.remove('disabled');$('#downloadBtn').setAttribute('aria-disabled','false');$('#downloadNote').textContent='Klip sudah siap. Klik Download Klip untuk menyimpan file WebM.';$('#exportStatus').textContent=facecamRegion?'Klip siap — 9:16 + audio + adaptive facecam framing.':'Klip siap — 9:16 + audio. Facecam tidak terdeteksi secara yakin.';toast('Klip selesai dibuat.')
-  }catch(e){console.error(e);$('#exportStatus').textContent='Export gagal: '+(e.message||'browser tidak mendukung MediaRecorder.');toast('Export gagal.')}
-  finally{$('#makeClipBtn').disabled=false}
+    v=document.createElement('video');v.src=sourceURL;v.muted=false;v.volume=1;v.playsInline=true;v.preload='auto';
+    await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=()=>rej(v.error||new Error('Video tidak dapat dibaca'))});
+    facecamRegion=null;try{facecamRegion=await detectFacecamRegion(v)}catch(e){console.warn('Facecam detection unavailable',e)}
+    const canvas=document.createElement('canvas');canvas.width=540;canvas.height=960;const ctx=canvas.getContext('2d');
+    stream=canvas.captureStream(30);
+    try{
+      const AC=window.AudioContext||window.webkitAudioContext;
+      if(AC){ac=new AC();const src=ac.createMediaElementSource(v),dest=ac.createMediaStreamDestination();src.connect(dest);dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));if(ac.state==='suspended')await ac.resume();}
+    }catch(e){console.warn('Audio capture unavailable',e)}
+    const mime=MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')?'video/webm;codecs=vp9,opus':(MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')?'video/webm;codecs=vp8,opus':'video/webm');
+    rec=new MediaRecorder(stream,{mimeType:mime});const chunks=[];
+    rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
+    const start=clamp(selectedMoment.start,0,Math.max(0,v.duration-.05));
+    const end=Math.min(v.duration,start+Math.min(120,selectedMoment.duration||selectedMoment.sourceDuration||30));
+    await seek(v,start);
+    let recording=true;
+    const draw=()=>{if(!recording)return;drawVertical(ctx,v,canvas.width,canvas.height);raf=requestAnimationFrame(draw)};
+    const stopped=new Promise(resolve=>rec.addEventListener('stop',resolve,{once:true}));
+    rec.start(250);draw();
+    await v.play();
+    const total=Math.max(.1,end-start);
+    while(v.currentTime<end-.04 && !v.ended){
+      const progress=clamp((v.currentTime-start)/total,0,1);
+      $('#exportStatus').textContent=`Membuat video 9:16 + audio... ${Math.round(progress*100)}%`;
+      await wait(80);
+    }
+    recording=false;if(raf)cancelAnimationFrame(raf);v.pause();
+    if(rec.state!=='inactive')rec.stop();
+    await stopped;
+    if(!chunks.length)throw new Error('File hasil rekaman kosong');
+    generatedURL=URL.createObjectURL(new Blob(chunks,{type:rec.mimeType||'video/webm'}));
+    $('#downloadBtn').href=generatedURL;$('#downloadBtn').download=`AI-CLIP-${selectedMoment.title.replace(/[^a-z0-9]+/gi,'-').toLowerCase()}.webm`;
+    $('#downloadBtn').classList.remove('hidden','disabled');$('#downloadBtn').setAttribute('aria-disabled','false');
+    $('#downloadNote').textContent='Klip siap diunduh dalam format WebM.';
+    $('#exportStatus').textContent=facecamRegion?'Klip selesai — 9:16, audio, dan facecam terdeteksi.':'Klip selesai — 9:16 dan audio. Facecam belum terdeteksi dengan yakin.';
+    toast('Klip selesai dibuat.');
+  }catch(e){
+    console.error(e);$('#exportStatus').textContent='Export gagal: '+(e.message||'browser tidak mendukung MediaRecorder.');toast('Export gagal.');
+  }finally{
+    if(raf)cancelAnimationFrame(raf);
+    if(v){try{v.pause();v.src='';}catch{}}
+    if(stream)stream.getTracks().forEach(t=>t.stop());
+    if(ac)try{await ac.close()}catch{}
+    $('#makeClipBtn').disabled=false;
+  }
 }
 $('#makeClipBtn').onclick=makeClip;

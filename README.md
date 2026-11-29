@@ -1,32 +1,31 @@
-# AI-CLIP Smart Scan — GitHub Pages
+# AI-CLIP Smart Scan — GitHub Pages (v14)
 
-Browser-only AI-CLIP upgrade. Tidak membutuhkan server atau API berbayar.
+Browser-only project. Tidak membutuhkan server atau API berbayar.
 
-## Fitur yang benar-benar diimplementasikan
-- Smart Scan adaptif untuk video pendek maupun panjang; interval sampling menyesuaikan durasi.
-- Ranking 0–100 berbasis gabungan sinyal visual + audio: perubahan frame, intensitas audio, lonjakan audio, perubahan visual, build-up, event, dan penalti bagian monoton.
-- Kandidat diberi kategori dan alasan pemilihan, bukan hanya label "high activity".
-- Diversity filter supaya kandidat tidak menumpuk pada timestamp yang sama.
-- Window klip otomatis 15/30/60 detik dengan usaha mempertahankan build-up sebelum event.
-- Export 9:16 melalui canvas + MediaRecorder browser dengan audio bila browser mendukung capture Web Audio.
-- Adaptive facecam framing berbasis heuristik area wajah/skin pada sudut frame. Ini BUKAN model face detector dan tidak diklaim sebagai face detection AI.
-- Caption dan hashtag disesuaikan dengan kategori momen.
-- Semua proses berat tetap asynchronous sehingga UI tidak sengaja dikunci/di-freeze.
+## Perbaikan pada v14
+- Sampling visual dibuat lebih rapat (sekitar 1–4 detik sesuai durasi video) agar kejadian singkat lebih kecil kemungkinannya terlewat.
+- Normalisasi audio memakai persentil agar satu puncak audio ekstrem tidak mendominasi seluruh skala.
+- Label Jumpscare dibuat lebih ketat: harus ada gabungan bukti lonjakan audio, perubahan visual/aktivitas, dan intensitas kejadian.
+- Kandidat berdasar bukti lemah disaring dan hasil dibatasi maksimal dua kandidat per kategori agar daftar tidak dipenuhi label yang sama.
+- Durasi klip memakai jendela konteks yang lebih terukur di sekitar timestamp, bukan memperluas klip hingga puluhan detik tanpa batas konteks yang jelas. Maksimal 120 detik.
+- Deteksi facecam memeriksa konsistensi sudut frame di beberapa titik waktu; tetap heuristik warna kulit, bukan face detector AI.
+- Export menunggu pemutaran video benar-benar berjalan, menunggu event `stop` MediaRecorder dengan urutan aman, dan membersihkan track audio/video setelah proses selesai.
+- MIME WebM/VP9 atau WebM/VP8 dipilih berdasarkan dukungan browser. File tidak diberi ekstensi MP4 palsu.
 
-## Keterbatasan yang sengaja tidak dipalsukan
-- Project ini belum memakai Whisper/ASR browser untuk transkripsi ucapan dari file video. Implementasi speech-to-text penuh membutuhkan model ASR yang cukup besar dan perlu di-load di browser; menambahkan tombol/mock subtitle tanpa model nyata akan menyesatkan.
-- Preview sebelum export tetap menggunakan source video. Renderer export adalah canvas 9:16. Setelah export, file yang di-download adalah hasil renderer tersebut. Menyamakan preview dan export 100% membutuhkan preview pipeline berbasis canvas yang lebih lanjut.
-- Export saat ini WebM karena MediaRecorder merupakan jalur browser-native paling stabil. Jangan menganggap output sebagai MP4.
+## Cara kerja dan batas kemampuan
+- Smart Scan saat ini adalah analisis heuristik di browser: energi audio, lonjakan audio, perubahan frame, gerakan visual, dan konteks waktu.
+- Project ini BELUM memiliki model multimodal yang memahami objek/monster/ekspresi wajah, dan BELUM memakai speech-to-text/Whisper. Karena itu, kategori seperti Jumpscare adalah kandidat berbasis sinyal, bukan jaminan bahwa adegan benar-benar jumpscare.
+- Facecam belum dikenali dengan model deteksi wajah. Hasil pemisahan facecam dapat gagal pada layout atau pencahayaan tertentu.
+- Export menggunakan canvas + MediaRecorder. Kompatibilitas dan kualitas akhir bergantung pada browser, codec, dan kemampuan perangkat.
+- Output adalah WebM. MP4 membutuhkan encoder/muxer tambahan atau proses backend.
 
 ## Cara pakai
-1. Upload seluruh file ke repository GitHub.
+1. Upload seluruh file ZIP ke repository GitHub.
 2. Aktifkan GitHub Pages dari branch `main` / root.
-3. Buka halaman Pages.
-4. Upload video.
-5. Klik **Mulai Smart Scan**.
-6. Pilih 15, 30, atau 60 detik.
-7. Pilih kandidat dan klik **Buat & Rekam Klip**.
-8. Download file `.webm`.
+3. Buka halaman Pages dan upload video.
+4. Klik **Mulai Smart Scan**.
+5. Pilih kandidat, lalu klik **Buat Klip**.
+6. Tunggu proses export selesai dan klik **Download Klip**.
 
 ## File utama
 - `index.html` — struktur UI.
