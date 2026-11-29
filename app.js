@@ -324,52 +324,128 @@ function drawVertical(ctx,v,w,h){
 
 async function makeClip(){
   if(!selectedMoment||!sourceURL)return;
-  $('#makeClipBtn').disabled=true;$('#exportStatus').textContent='Menyiapkan klip...';
+  $('#makeClipBtn').disabled=true;
+  $('#exportStatus').textContent='Menyiapkan klip dan memeriksa jalur audio...';
   if(generatedURL)URL.revokeObjectURL(generatedURL);
-  let ac=null, raf=0, v=null, stream=null, rec=null;
+  let v=null,canvasStream=null,audioCaptureStream=null,rec=null,frameTimer=null,ac=null,raf=0;
   try{
-    v=document.createElement('video');v.src=sourceURL;v.muted=false;v.volume=1;v.playsInline=true;v.preload='auto';
+    v=document.createElement('video');
+    v.src=sourceURL;v.muted=false;v.volume=1;v.playsInline=true;v.preload='auto';
     await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=()=>rej(v.error||new Error('Video tidak dapat dibaca'))});
-    facecamRegion=null;try{facecamRegion=await detectFacecamRegion(v)}catch(e){console.warn('Facecam detection unavailable',e)}
-    const canvas=document.createElement('canvas');canvas.width=540;canvas.height=960;const ctx=canvas.getContext('2d');
-    stream=canvas.captureStream(30);
-    try{
-      const AC=window.AudioContext||window.webkitAudioContext;
-      if(AC){ac=new AC();const src=ac.createMediaElementSource(v),dest=ac.createMediaStreamDestination();src.connect(dest);dest.stream.getAudioTracks().forEach(t=>stream.addTrack(t));if(ac.state==='suspended')await ac.resume();}
-    }catch(e){console.warn('Audio capture unavailable',e)}
-    const mime=MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')?'video/webm;codecs=vp9,opus':(MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')?'video/webm;codecs=vp8,opus':'video/webm');
-    rec=new MediaRecorder(stream,{mimeType:mime});const chunks=[];
-    rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
-    const start=clamp(selectedMoment.start,0,Math.max(0,v.duration-.05));
-    const end=Math.min(v.duration,start+Math.min(120,selectedMoment.duration||selectedMoment.sourceDuration||30));
-    await seek(v,start);
-    let recording=true;
-    const draw=()=>{if(!recording)return;drawVertical(ctx,v,canvas.width,canvas.height);raf=requestAnimationFrame(draw)};
-    const stopped=new Promise(resolve=>rec.addEventListener('stop',resolve,{once:true}));
-    rec.start(250);draw();
-    await v.play();
+    await new Promise((res,rej)=>{
+      if(v.readyState>=2)return res();
+      v.oncanplay=()=>res();v.onerror=()=>rej(v.error||new Error('Frame video tidak dapat dimuat'));
+      v.load();
+    });
+    facecamRegion=null;
+    try{facecamRegion=await detectFacecamRegion(v)}catch(e){console.warn('Facecam detection unavailable',e)}
+
+    const start=clamp(Number(selectedMoment.start)||0,0,Math.max(0,v.duration-.05));
+    const requested=Math.min(120,Math.max(1,Number(selectedMoment.duration||selectedMoment.sourceDuration)||30));
+    const end=Math.min(v.duration,start+requested);
     const total=Math.max(.1,end-start);
-    while(v.currentTime<end-.04 && !v.ended){
-      const progress=clamp((v.currentTime-start)/total,0,1);
-      $('#exportStatus').textContent=`Membuat video 9:16 + audio... ${Math.round(progress*100)}%`;
-      await wait(80);
+    await seek(v,start);
+
+    const canvas=document.createElement('canvas');canvas.width=1080;canvas.height=1920;
+    const ctx=canvas.getContext('2d',{alpha:false,desynchronized:true});
+    if(!ctx)throw new Error('Canvas tidak tersedia');
+
+    // Manual frame capture: gambar diambil pada interval tetap, bukan setiap repaint layar.
+    canvasStream=canvas.captureStream(0);
+    let canvasTrack=canvasStream.getVideoTracks()[0];
+    if(!canvasTrack)throw new Error('Browser tidak menyediakan video track dari canvas');
+    // Browser tanpa requestFrame memakai captureStream(30) sebagai fallback.
+    if(typeof canvasTrack.requestFrame!=='function'){
+      canvasStream.getTracks().forEach(t=>t.stop());
+      canvasStream=canvas.captureStream(30);
+      canvasTrack=canvasStream.getVideoTracks()[0];
     }
-    recording=false;if(raf)cancelAnimationFrame(raf);v.pause();
-    if(rec.state!=='inactive')rec.stop();
+
+    // Ambil audio langsung dari elemen video agar clock audio tetap mengikuti sumber.
+    const captureFn=v.captureStream||v.mozCaptureStream;
+    if(captureFn){
+      try{audioCaptureStream=captureFn.call(v)}catch(e){console.warn('Direct audio capture failed',e)}
+    }
+    let audioTracks=audioCaptureStream?audioCaptureStream.getAudioTracks().filter(t=>t.readyState==='live') : [];
+
+    // Fallback AudioContext hanya jika browser tidak menyediakan captureStream audio.
+    if(!audioTracks.length){
+      const AC=window.AudioContext||window.webkitAudioContext;
+      if(AC){
+        ac=new AC();
+        const src=ac.createMediaElementSource(v),dest=ac.createMediaStreamDestination();
+        src.connect(dest);
+        audioTracks=dest.stream.getAudioTracks().filter(t=>t.readyState==='live');
+        if(ac.state==='suspended')await ac.resume();
+        audioCaptureStream=dest.stream;
+      }
+    }
+    if(!audioTracks.length)throw new Error('Audio track tidak berhasil dibuat. Export dihentikan agar tidak menghasilkan video tanpa suara.');
+    audioTracks.forEach(t=>{t.enabled=true;canvasStream.addTrack(t)});
+
+    const mimeCandidates=['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+    const mime=mimeCandidates.find(t=>MediaRecorder.isTypeSupported(t));
+    if(!mime)throw new Error('Browser tidak mendukung format rekaman WebM');
+    rec=new MediaRecorder(canvasStream,{mimeType:mime,videoBitsPerSecond:5_000_000,audioBitsPerSecond:160_000});
+    const chunks=[];
+    rec.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};
+    const stopped=new Promise((resolve,reject)=>{
+      rec.addEventListener('stop',resolve,{once:true});
+      rec.addEventListener('error',e=>reject(e.error||new Error('MediaRecorder mengalami error')),{once:true});
+    });
+
+    const drawFrame=()=>{
+      drawVertical(ctx,v,canvas.width,canvas.height);
+      if(canvasTrack.requestFrame)canvasTrack.requestFrame();
+    };
+    drawFrame();
+    rec.start(1000);
+    const fps=30,frameInterval=1000/fps;
+    let lastProgress=-1;
+    frameTimer=setInterval(()=>{
+      if(!v||v.readyState<2)return;
+      drawFrame();
+      const progress=Math.min(100,Math.max(0,Math.round(((v.currentTime-start)/total)*100)));
+      if(progress!==lastProgress){lastProgress=progress;$('#exportStatus').textContent=`Membuat video 9:16 + audio sinkron... ${progress}%`}
+      if(v.currentTime>=end-.025){
+        clearInterval(frameTimer);frameTimer=null;
+        v.pause();
+        // Beri MediaRecorder waktu mengirim frame/audio terakhir sebelum ditutup.
+        setTimeout(()=>{if(rec&&rec.state!=='inactive')rec.stop()},250);
+      }
+    },frameInterval);
+
+    await v.play();
+    // Timeout pengaman jika currentTime macet karena decoder/browser.
+    const watchdogTimer=setTimeout(()=>{
+      if(frameTimer){clearInterval(frameTimer);frameTimer=null}
+      if(v&&!v.paused)v.pause();
+      if(rec&&rec.state!=='inactive')rec.stop();
+    },Math.ceil(total*1000)+15000);
     await stopped;
+    clearTimeout(watchdogTimer);
     if(!chunks.length)throw new Error('File hasil rekaman kosong');
-    generatedURL=URL.createObjectURL(new Blob(chunks,{type:rec.mimeType||'video/webm'}));
-    $('#downloadBtn').href=generatedURL;$('#downloadBtn').download=`AI-CLIP-${selectedMoment.title.replace(/[^a-z0-9]+/gi,'-').toLowerCase()}.webm`;
-    $('#downloadBtn').classList.remove('hidden','disabled');$('#downloadBtn').setAttribute('aria-disabled','false');
-    $('#downloadNote').textContent='Klip siap diunduh dalam format WebM.';
-    $('#exportStatus').textContent=facecamRegion?'Klip selesai — 9:16, audio, dan facecam terdeteksi.':'Klip selesai — 9:16 dan audio. Facecam belum terdeteksi dengan yakin.';
-    toast('Klip selesai dibuat.');
+
+    const blob=new Blob(chunks,{type:rec.mimeType||'video/webm'});
+    if(blob.size<50000)throw new Error('Hasil export terlalu kecil; rekaman kemungkinan tidak lengkap');
+    generatedURL=URL.createObjectURL(blob);
+    $('#downloadBtn').href=generatedURL;
+    $('#downloadBtn').download=`AI-CLIP-${selectedMoment.title.replace(/[^a-z0-9]+/gi,'-').toLowerCase()}.webm`;
+    $('#downloadBtn').classList.remove('hidden','disabled');
+    $('#downloadBtn').setAttribute('aria-disabled','false');
+    $('#downloadNote').textContent='Klip WebM siap diunduh. Durasi target '+Math.round(total)+' detik.';
+    $('#exportStatus').textContent=facecamRegion?'Klip selesai — video 30 FPS, audio disertakan, dan facecam terdeteksi.':'Klip selesai — video 30 FPS dan audio disertakan. Facecam belum terdeteksi dengan yakin.';
+    toast('Klip selesai dibuat. Periksa audio dan kelancaran sebelum digunakan.');
   }catch(e){
-    console.error(e);$('#exportStatus').textContent='Export gagal: '+(e.message||'browser tidak mendukung MediaRecorder.');toast('Export gagal.');
+    console.error(e);
+    $('#exportStatus').textContent='Export gagal: '+(e.message||'browser tidak mendukung perekaman.');
+    toast('Export gagal.');
   }finally{
+    if(frameTimer)clearInterval(frameTimer);
     if(raf)cancelAnimationFrame(raf);
     if(v){try{v.pause();v.src='';}catch{}}
-    if(stream)stream.getTracks().forEach(t=>t.stop());
+    if(canvasStream)canvasStream.getTracks().forEach(t=>t.stop());
+    if(audioCaptureStream)audioCaptureStream.getTracks().forEach(t=>t.stop());
     if(ac)try{await ac.close()}catch{}
     $('#makeClipBtn').disabled=false;
   }
